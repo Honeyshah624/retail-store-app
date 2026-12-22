@@ -1,0 +1,261 @@
+# Purpose: Test, build, publish, deploy, and smoke-test the retail-store
+# application. Tests, image builds, and deployment run on ephemeral ARC runners.
+name: Deploy Retail Store
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Deployment environment
+        required: true
+        type: choice
+        options: [dev]
+        default: dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: application-${{ inputs.environment }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  PROJECT_NAME: ${{ vars.PROJECT_NAME }}
+  CLUSTER_NAME: ${{ vars.CLUSTER_NAME }}
+  APP_NAMESPACE: ${{ vars.APP_NAMESPACE }}
+  STATE_PARAMETER: ${{ vars.STATE_PARAMETER }}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: ${{ inputs.environment }}
+    outputs:
+      registry: ${{ steps.identity.outputs.registry }}
+      source_sha: ${{ steps.source.outputs.sha }}
+      image_tag: ${{ steps.source.outputs.image_tag }}
+    steps:
+      - id: source
+        name: Select immutable application revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="${{ github.sha }}"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "image_tag=sha-$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          aws-access-key-id: ${{ secrets.APP_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.APP_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: identity
+        name: Verify AWS account and environment state
+        shell: bash
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          [[ "$account" == "${{ vars.AWS_ACCOUNT_ID }}" ]] || {
+            echo "AWS account mismatch" >&2
+            exit 1
+          }
+          state="$(aws ssm get-parameter --name "$STATE_PARAMETER" --query Parameter.Value --output text)"
+          [[ "$state" == "ARC_READY" || "$state" == "DEPLOYING" || "$state" == "ONLINE" ]] || {
+            echo "Environment rejects deployment in state: $state" >&2
+            exit 1
+          }
+          aws eks describe-cluster --name "$CLUSTER_NAME" --query 'cluster.status' --output text | grep -qx ACTIVE
+          echo "registry=$account.dkr.ecr.$AWS_REGION.amazonaws.com" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: preflight
+    runs-on: ${{ vars.ARC_RUNNER_NAME }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        component: [ui, catalog, cart, orders, checkout]
+    steps:
+      - name: Checkout immutable application revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Configure Java
+        uses: actions/setup-java@v5
+        if: matrix.component == 'ui' || matrix.component == 'cart' || matrix.component == 'orders'
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: src/${{ matrix.component }}/pom.xml
+
+      - name: Configure Go
+        uses: actions/setup-go@v6
+        if: matrix.component == 'catalog'
+        with:
+          go-version-file: src/catalog/go.mod
+          cache-dependency-path: src/catalog/go.sum
+
+      - name: Configure Node.js
+        uses: actions/setup-node@v4
+        if: matrix.component == 'checkout'
+        with:
+          node-version: "24"
+
+      - name: Test component
+        working-directory: src/${{ matrix.component }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.component }}" in
+            ui|cart|orders) ./mvnw --batch-mode --no-transfer-progress test -DexcludedGroups=integration ;;
+            catalog) go test ./... ;;
+            checkout) corepack enable; yarn install --immutable; yarn lint; yarn test; yarn build ;;
+          esac
+
+  build-push:
+    needs: [preflight, test]
+    runs-on: ${{ vars.ARC_RUNNER_NAME }}
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        component: [ui, catalog, cart, orders, checkout]
+    steps:
+      - name: Checkout immutable application revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          aws-access-key-id: ${{ secrets.APP_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.APP_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push immutable image
+        env:
+          REGISTRY: ${{ needs.preflight.outputs.registry }}
+          COMPONENT: ${{ matrix.component }}
+          IMAGE_TAG: ${{ needs.preflight.outputs.image_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="$REGISTRY/$PROJECT_NAME-$COMPONENT:$IMAGE_TAG"
+          if docker manifest inspect "$image" >/dev/null 2>&1; then
+            echo "Immutable image already exists: $image"
+            exit 0
+          fi
+          docker build --pull --tag "$image" "src/$COMPONENT"
+          docker push "$image"
+
+  deploy:
+    needs: [preflight, build-push]
+    runs-on: ${{ vars.ARC_RUNNER_NAME }}
+    timeout-minutes: 75
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout immutable application revision
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.preflight.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          aws-access-key-id: ${{ secrets.APP_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.APP_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install AWS CLI
+        shell: bash
+        env:
+          AWS_CLI_VERSION: 2.37.12
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) aws_arch=x86_64 ;;
+            aarch64|arm64) aws_arch=aarch64 ;;
+            *) echo "Unsupported runner architecture" >&2; exit 1 ;;
+          esac
+          curl --fail --silent --show-error --location \
+            "https://awscli.amazonaws.com/awscli-exe-linux-${aws_arch}-${AWS_CLI_VERSION}.zip" \
+            --output "$RUNNER_TEMP/awscliv2.zip"
+          unzip -q "$RUNNER_TEMP/awscliv2.zip" -d "$RUNNER_TEMP/awscli-installer"
+          mkdir -p "$RUNNER_TEMP/bin"
+          "$RUNNER_TEMP/awscli-installer/aws/install" \
+            --install-dir "$RUNNER_TEMP/aws-cli" \
+            --bin-dir "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.35.0
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4.3.1
+        with:
+          version: v3.19.0
+
+      - name: Deploy application chart
+        env:
+          REGISTRY: ${{ needs.preflight.outputs.registry }}
+          IMAGE_TAG: ${{ needs.preflight.outputs.image_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+          helm dependency build src/app/chart
+          helm upgrade --install retail-store src/app/chart \
+            --namespace "$APP_NAMESPACE" \
+            --create-namespace \
+            --set-string cart.image.repository="$REGISTRY/$PROJECT_NAME-cart" \
+            --set-string cart.image.tag="$IMAGE_TAG" \
+            --set-string catalog.image.repository="$REGISTRY/$PROJECT_NAME-catalog" \
+            --set-string catalog.image.tag="$IMAGE_TAG" \
+            --set-string checkout.image.repository="$REGISTRY/$PROJECT_NAME-checkout" \
+            --set-string checkout.image.tag="$IMAGE_TAG" \
+            --set-string orders.image.repository="$REGISTRY/$PROJECT_NAME-orders" \
+            --set-string orders.image.tag="$IMAGE_TAG" \
+            --set-string ui.image.repository="$REGISTRY/$PROJECT_NAME-ui" \
+            --set-string ui.image.tag="$IMAGE_TAG" \
+            --set ui.service.type=LoadBalancer \
+            --set-string ui.service.loadBalancerClass=eks.amazonaws.com/nlb \
+            --set-string ui.service.annotations."service\.beta\.kubernetes\.io/aws-load-balancer-scheme"=internet-facing \
+            --wait \
+            --timeout 30m
+
+      - name: Validate rollout and smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl -n "$APP_NAMESPACE" wait --for=condition=Available deployment --all --timeout=15m
+          endpoint=""
+          for _ in $(seq 1 60); do
+            endpoint="$(kubectl -n "$APP_NAMESPACE" get service ui -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+            [[ -n "$endpoint" ]] && break
+            sleep 10
+          done
+          [[ -n "$endpoint" ]]
+          curl --fail --retry 30 --retry-delay 10 --retry-all-errors "http://$endpoint/" >/dev/null
+          {
+            echo "### Retail Store deployment"
+            echo "Revision: ${{ needs.preflight.outputs.source_sha }}"
+            echo "Application: http://$endpoint"
+          } >> "$GITHUB_STEP_SUMMARY"
