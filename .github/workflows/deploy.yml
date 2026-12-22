@@ -1,6 +1,7 @@
 # Purpose: Test, build, publish, deploy, and smoke-test the retail-store
 # application. Tests, image builds, and deployment run on ephemeral ARC runners.
 name: Deploy Retail Store
+run-name: Deploy Retail Store [${{ inputs.request_id || github.run_id }}]
 
 on:
   workflow_dispatch:
@@ -11,6 +12,10 @@ on:
         type: choice
         options: [dev]
         default: dev
+      request_id:
+        description: Orchestrator request identifier
+        required: false
+        default: manual
 
 permissions:
   contents: read

@@ -1,6 +1,7 @@
 # Purpose: Prove that GitHub can queue a job on the ARC scale set and that the
 # resulting ephemeral runner pod can authenticate to AWS and reach EKS.
 name: ARC Smoke Test
+run-name: ARC Smoke Test [${{ inputs.request_id || github.run_id }}]
 
 on:
   workflow_dispatch:
@@ -11,6 +12,10 @@ on:
         type: choice
         options: [dev]
         default: dev
+      request_id:
+        description: Orchestrator request identifier
+        required: false
+        default: manual
 
 permissions:
   contents: read

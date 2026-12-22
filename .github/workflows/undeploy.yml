@@ -1,6 +1,7 @@
 # Purpose: Remove application-owned Kubernetes and AWS load-balancer resources
 # before the infrastructure repository removes ARC and destroys EKS.
 name: Undeploy Retail Store
+run-name: Undeploy Retail Store [${{ inputs.request_id || github.run_id }}]
 
 on:
   workflow_dispatch:
@@ -11,6 +12,10 @@ on:
         type: choice
         options: [dev]
         default: dev
+      request_id:
+        description: Orchestrator request identifier
+        required: false
+        default: manual
 
 permissions:
   contents: read

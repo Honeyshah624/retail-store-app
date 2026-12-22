@@ -1,0 +1,36 @@
+# Purpose: Validate the custom ARC deployment automation without deploying.
+name: Validate Application Automation
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/undeploy.yml"
+      - ".github/workflows/arc-smoke.yml"
+      - ".github/workflows/validate-automation.yml"
+      - "scripts/cleanup-workloads.sh"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/undeploy.yml"
+      - ".github/workflows/arc-smoke.yml"
+      - ".github/workflows/validate-automation.yml"
+      - "scripts/cleanup-workloads.sh"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: ShellCheck
+        run: shellcheck scripts/cleanup-workloads.sh
+      - name: Actionlint
+        uses: raven-actions/actionlint@v2.1.2
+      - name: Bash syntax
+        run: bash -n scripts/cleanup-workloads.sh
