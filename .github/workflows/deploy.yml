@@ -73,7 +73,11 @@ jobs:
             echo "Environment rejects deployment in state: $state" >&2
             exit 1
           }
-          aws eks describe-cluster --name "$CLUSTER_NAME" --query 'cluster.status' --output text | grep -qx ACTIVE
+          cluster_status="$(aws eks describe-cluster --name "$CLUSTER_NAME" --query 'cluster.status' --output text)"
+          [[ "$cluster_status" == "ACTIVE" ]] || {
+            echo "Cluster $CLUSTER_NAME is $cluster_status, not ACTIVE" >&2
+            exit 1
+          }
           echo "registry=$account.dkr.ecr.$AWS_REGION.amazonaws.com" >> "$GITHUB_OUTPUT"
 
   test:

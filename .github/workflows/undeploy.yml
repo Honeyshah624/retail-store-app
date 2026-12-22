@@ -35,6 +35,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: ${{ inputs.environment }}
+    outputs:
+      cluster_present: ${{ steps.verify.outputs.cluster_present }}
     steps:
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6.3.2
@@ -43,7 +45,8 @@ jobs:
           aws-secret-access-key: ${{ secrets.APP_AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Verify target environment
+      - id: verify
+        name: Verify target environment
         shell: bash
         run: |
           set -euo pipefail
@@ -52,10 +55,25 @@ jobs:
             echo "AWS account mismatch" >&2
             exit 1
           }
-          aws eks describe-cluster --name "$CLUSTER_NAME" --query 'cluster.status' --output text | grep -qx ACTIVE
+          # An absent cluster has no application resources left to remove, so
+          # the orchestrator can continue to the infrastructure destroy stage.
+          if status="$(aws eks describe-cluster --name "$CLUSTER_NAME" --query 'cluster.status' --output text 2>&1)"; then
+            [[ "$status" == "ACTIVE" ]] || {
+              echo "Cluster $CLUSTER_NAME is $status, not ACTIVE" >&2
+              exit 1
+            }
+            echo "cluster_present=true" >> "$GITHUB_OUTPUT"
+          elif grep -q 'ResourceNotFoundException' <<<"$status"; then
+            echo "Cluster $CLUSTER_NAME is absent; nothing to undeploy."
+            echo "cluster_present=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$status" >&2
+            exit 1
+          fi
 
   cleanup:
     needs: preflight
+    if: needs.preflight.outputs.cluster_present == 'true'
     runs-on: ${{ vars.ARC_RUNNER_NAME }}
     timeout-minutes: 30
     environment: ${{ inputs.environment }}

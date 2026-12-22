@@ -37,8 +37,7 @@ kubectl -n "$APP_NAMESPACE" delete pvc --all \
 remaining="$(
   kubectl -n "$APP_NAMESPACE" get \
     deployment,statefulset,daemonset,job,cronjob,ingress,pvc \
-    --ignore-not-found --output=name
-  2>/dev/null || true
+    --ignore-not-found --output=name 2>/dev/null || true
 )"
 
 if [[ -n "$remaining" ]]; then
