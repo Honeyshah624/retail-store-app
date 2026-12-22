@@ -230,10 +230,11 @@ jobs:
         run: |
           set -euo pipefail
           aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+          # The namespace is created by retail-store-infra (install-arc.sh). The
+          # application IAM user is scoped to it and cannot create namespaces.
           helm dependency build src/app/chart
           helm upgrade --install retail-store src/app/chart \
             --namespace "$APP_NAMESPACE" \
-            --create-namespace \
             --set-string cart.image.repository="$REGISTRY/$PROJECT_NAME-cart" \
             --set-string cart.image.tag="$IMAGE_TAG" \
             --set-string catalog.image.repository="$REGISTRY/$PROJECT_NAME-catalog" \
